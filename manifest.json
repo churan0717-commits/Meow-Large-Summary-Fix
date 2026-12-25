@@ -1,0 +1,14 @@
+{
+  "display_name": "喵喵大总结",
+  "loading_order": 100,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "NUE-喵喵电波",
+  "version": "1.11.1",
+  "minimum_client_version": "1.14.0",
+  "generate_interceptor": "meowLargeSummaryGenerationInterceptor",
+  "auto_update": false,
+  "hooks": {
+    "update": "onExtensionUpdate"
+  }
+}
