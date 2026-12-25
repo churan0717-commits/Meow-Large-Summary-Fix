@@ -26,7 +26,7 @@ import { MODULE_NAME, ENTRY_MARKER, resetArchive, bindArchiveIdentity, planBranc
 import { entryMetadata, listOwnedEntries, isOwnedEntry, summaryComment, archiveRecords, hasWorldBookEdit, consolidateArchive } from './modules/summary-archive.js';
 import { backupMemory, backupMetadata, isStrippedSummary, buildEntryIndex, repairEntryMarkers, repairedEntryIds, adoptChatEntry, labelOrphanEntries } from './modules/summary-archive.js';
 
-const EXTENSION_VERSION = '1.11.1';
+const EXTENSION_VERSION = '1.11.2';
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
 let settings;
