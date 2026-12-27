@@ -26,7 +26,7 @@ import { MODULE_NAME, ENTRY_MARKER, resetArchive, bindArchiveIdentity, planBranc
 import { entryMetadata, listOwnedEntries, isOwnedEntry, summaryComment, archiveRecords, hasWorldBookEdit, consolidateArchive } from './modules/summary-archive.js';
 import { backupMemory, backupMetadata, isStrippedSummary, buildEntryIndex, repairEntryMarkers, repairedEntryIds, adoptChatEntry, labelOrphanEntries } from './modules/summary-archive.js';
 
-const EXTENSION_VERSION = '1.11.5';
+const EXTENSION_VERSION = '1.11.6';
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
 let settings;
@@ -122,15 +122,17 @@ function diagLine() {
     return diagEvents.slice(-14).map(e => e.event + (e.detail ? `(${e.detail})` : '')).join(' → ');
 }
 function renderDiag() {
-    if (!ui || typeof document === 'undefined') return;
-    let el = ui.querySelector('.als-diag');
-    if (!el) {
-        el = document.createElement('div');
-        el.className = 'als-diag';
-        el.style.cssText = 'font-size:12px;opacity:.85;word-break:break-all;margin:6px 0;';
-        (ui.querySelector('.als-status')?.parentElement || ui).appendChild(el);
-    }
-    el.textContent = '诊断：' + diagLine();
+    try {
+        if (!ui || typeof document === 'undefined') return;
+        let el = ui.querySelector('.als-diag');
+        if (!el) {
+            el = document.createElement('div');
+            el.className = 'als-diag';
+            if (el.style) el.style.cssText = 'font-size:12px;opacity:.85;word-break:break-all;margin:6px 0;';
+            (ui.querySelector('.als-status')?.parentElement || ui).appendChild(el);
+        }
+        el.textContent = '诊断：' + diagLine();
+    } catch { /* 诊断失败绝不影响总结 */ }
 }
 function diagLog(event, detail = '') {
     try {
@@ -3477,16 +3479,21 @@ globalThis.meowLargeSummaryGenerationInterceptor = (_chat, _contextSize, abort, 
     }
     // 桃桃版：宿主 GENERATION_AFTER_COMMANDS 的 type/时序与预期不同时
     // interceptorPending 可能没置上，总结自己的 quiet 生成会被下方 sendLock
-    // 掐掉、请求根本不发。总结请求活跃期间的第一个 quiet 即视为本次总结
-    // 放行（单次认领，之后 quiet/normal/continue 仍被 sendLock 拦）。
-    if (type === 'quiet' && summaryRequest && !summaryRequest.interceptorClaimed
+    // 掐掉、请求根本不发。总结请求活跃期间的 quiet 即视为本次总结放行。
+    // 云酒馆实测 interceptor 会被重复调用（第一次认领、第二次 claimed=true
+    // 后落到 sendLock abort），故活跃期间 quiet 一律放行、容忍重复调用；
+    // captureCoverageSources 只在首次认领时做。sendLock 只拦非 quiet。
+    // 已取消的总结不放行，仍落到下方 abort。
+    if (type === 'quiet' && summaryRequest
         && (summaryRequest.sending || summaryRequest.afterCommands || summaryRequest.interceptorPending)
         && !summaryWasCancelled()) {
-        diagLog('interceptor-pass', 'claim');
-        summaryRequest.interceptorClaimed = true;
+        diagLog('interceptor-pass', summaryRequest.interceptorClaimed ? 'repeat' : 'claim');
+        if (!summaryRequest.interceptorClaimed) {
+            summaryRequest.interceptorClaimed = true;
+            captureCoverageSources(summaryRequest.coverage, _chat);
+        }
         summaryRequest.afterCommands = false;
         summaryRequest.interceptorPending = false;
-        captureCoverageSources(summaryRequest.coverage, _chat);
         return;
     }
     // The supported ST interceptor aborts a model generation after slash
