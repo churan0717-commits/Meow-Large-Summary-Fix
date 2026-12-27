@@ -26,7 +26,7 @@ import { MODULE_NAME, ENTRY_MARKER, resetArchive, bindArchiveIdentity, planBranc
 import { entryMetadata, listOwnedEntries, isOwnedEntry, summaryComment, archiveRecords, hasWorldBookEdit, consolidateArchive } from './modules/summary-archive.js';
 import { backupMemory, backupMetadata, isStrippedSummary, buildEntryIndex, repairEntryMarkers, repairedEntryIds, adoptChatEntry, labelOrphanEntries } from './modules/summary-archive.js';
 
-const EXTENSION_VERSION = '1.11.4';
+const EXTENSION_VERSION = '1.11.5';
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
 let settings;
@@ -112,11 +112,41 @@ const capabilities = Object.freeze(Object.assign(['runManual.template', 'runManu
 const SETTING_FIELDS = ['enabled', 'autoEnabled', 'liteChecks', 'streamSummary', 'geminiShieldInput', 'geminiShieldOutput', 'threshold', 'keepRecent', 'hideAfter', 'worldBookName', 'depth', 'mode', 'promptStyle', 'instructionPosition', 'instructionDepth', 'instructionRole', 'apiMode', 'secondaryUrl', 'secondaryKey', 'secondaryModel', 'secondaryModels', 'summaryStrategy', 'batchBudgetMode', 'batchInputTokens', 'secondaryMaxTokens', 'compressTarget', 'compressRounds'];
 const INSTRUCTION_POSITIONS = { tail: null, before: 2, after: 0, depth: 1 };
 
+// 桃桃版诊断（1.11.5）：只记录最近一次总结的关键节点，不改变任何行为。
+// 云酒馆 quiet 生成发不出请求、本地复现不了时，靠面板这一行定位掐点。
+// 只记事件名/type/布尔/路径，不记正文、地址参数与钥匙。
+const DIAG_KEY = 'als-diag-last';
+let diagEvents = [];
+try { diagEvents = JSON.parse(localStorage.getItem(DIAG_KEY) || '[]'); } catch { diagEvents = []; }
+function diagLine() {
+    return diagEvents.slice(-14).map(e => e.event + (e.detail ? `(${e.detail})` : '')).join(' → ');
+}
+function renderDiag() {
+    if (!ui || typeof document === 'undefined') return;
+    let el = ui.querySelector('.als-diag');
+    if (!el) {
+        el = document.createElement('div');
+        el.className = 'als-diag';
+        el.style.cssText = 'font-size:12px;opacity:.85;word-break:break-all;margin:6px 0;';
+        (ui.querySelector('.als-status')?.parentElement || ui).appendChild(el);
+    }
+    el.textContent = '诊断：' + diagLine();
+}
+function diagLog(event, detail = '') {
+    try {
+        diagEvents.push({ t: new Date().toISOString(), event, detail: String(detail).slice(0, 180) });
+        if (diagEvents.length > 80) diagEvents = diagEvents.slice(-80);
+        localStorage.setItem(DIAG_KEY, JSON.stringify(diagEvents));
+        renderDiag();
+    } catch { /* 诊断失败绝不影响总结 */ }
+}
+
 function setStatus(message) {
     const status = ui?.querySelector('.als-status');
     const notice = ui?.querySelector('.als-notice');
     if (notice) notice.hidden = /^(总结已保存，原文显隐保持不变|本次新隐藏 \d+ 条，保留原文 \d+ 条[，。]|自动总结已暂停，可手动总结|总结条目已同步|请选择角色卡的聊天存档|本轮上下文估算：|(?:当前存档|本轮回复后)上下文：)/.test(message);
     if (status) status.textContent = meowText(message);
+    renderDiag();
     publishIntegrationState();
 }
 
@@ -642,6 +672,7 @@ function assertSummaryActive() {
 }
 
 function onFinalPromptData(data, dryRun) {
+    if (summaryRequest) diagLog('finalPromptData', `dryRun=${Boolean(dryRun)} prompt=${Array.isArray(data?.prompt) ? 'array' : typeof data?.prompt} sent=${summaryRequest.sent}`);
     if (!dryRun && pendingGeneration?.lite && !summaryRequest) {
         pendingGeneration.input = data.prompt ?? data.input;
         pendingGeneration.inputRevision = liteContextRevision;
@@ -669,6 +700,7 @@ function onFinalPromptData(data, dryRun) {
 }
 
 function onMainApiRequest(data) {
+    if (summaryRequest) diagLog('settingsReady', `type=${data?.type} msgs=${Array.isArray(data?.messages) ? data.messages.length : '-'} sending=${summaryRequest.sending}`);
     if (pendingGeneration?.lite && !requestPreview && !summaryRequest && data.type === pendingGeneration.type && Array.isArray(data.messages)) {
         pendingGeneration.input = data.messages;
     }
@@ -1192,8 +1224,10 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         secondary, external, sourceOnly, coverage: sourceOnly ? null : createSummaryCoverage(context),
     };
     summaryRequest = request;
+    diagLog('summary-start', `mode=${settings.apiMode} mainApi=${context.mainApi} online=${context.onlineStatus} sourceOnly=${sourceOnly} pos=${request.position} lock=${sendLockDepth}`);
     const capturePrompt = async (data, dryRun) => {
         if (summaryRequest !== request || !request.coverage || dryRun || data?.dryRun) return;
+        diagLog('coverageEvent', `assembled=${data?.chat ? 'chat' : data?.prompt ? 'prompt' : data?.input ? 'input' : 'none'}`);
         const assembled = data?.chat ?? data?.prompt ?? data?.input;
         if (assembled == null) return;
         // Prefer CHAT_COMPLETION_PROMPT_READY, before EJS/settings hooks rewrite
@@ -1272,6 +1306,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
     const observeSummaryResponse = async function(input, init) {
         const url = typeof input === 'string' ? input : input?.url ?? String(input);
         const generationUrl = /\/api\/(?:backends\/[^/]+\/generate|novelai\/generate|horde\/generate)(?:[?#]|$)/.test(url);
+        diagLog('fetch', `${String(url).split(/[?#]/)[0].slice(-60)} gen=${generationUrl} sent=${request.sent}`);
         const matches = observing && generationUrl && matchesRequestBody(request.expectedBody, init?.body);
         if (observing && external && generationUrl && !matches) {
             if (task && request.coverage) task.coverageBlocked = true;
@@ -1281,6 +1316,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         // 桃桃版补丁：副 API 套用主 API 逻辑——不做一致性强校验拦截。
         // 请求体被其他脚本改写时不报错，下方仍用 buildSecondaryRequest 以副 API
         // config 强制覆盖 model/custom_url/headers，目的地不会回落主通道。
+        diagLog('fetchMatch', `matches=${Boolean(matches)} body=${typeof init?.body}`);
         const secondaryTarget = observing && secondary && generationUrl && typeof init?.body === 'string'
             && (matches || init.body.includes(JSON.stringify(request.prompt).slice(1, -1))
                 // 桃桃版：宿主 quiet 事件 data.type 与预期不同等情况下 onMainApiRequest
@@ -1433,12 +1469,15 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         refreshFinalHooks();
         // Use the actual quiet generation flow: regex, world info, extension
         // interceptors, EJS conditions, presets and current main API all run.
+        diagLog('generate-call', `quiet lock=${sendLockDepth}`);
         const response = await context.generate('quiet', { quiet_prompt: SUMMARY_TASK_INSTRUCTION, quietToLoud: false }, false);
+        diagLog('generate-return', `sent=${request.sent} resp=${typeof response} len=${typeof response === 'string' ? response.length : '-'}`);
         if (request.error) throw request.error;
         assertSummaryActive();
         if (request.cancelled || !isSameArchive(getContext(), archiveInfo, context.characterId)) {
             throw new Error('生成期间聊天存档已切换，本次总结已取消。');
         }
+        if (!request.sent) diagLog('not-sent', `mode=${settings.apiMode} online=${getContext()?.onlineStatus}`);
         if (!request.sent) throw new Error(external ? '喵，外部线路没有进入酒馆发送流程，请确认酒馆当前主连接可用。' : secondary
             ? '喵，副 API 总结还没进入酒馆发送流程，请先保持酒馆当前主连接可用，再试一次。'
             : '酒馆没有发出大总结请求，请确认主 API 已连接。');
@@ -3397,6 +3436,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
 }
 
 function onGenerationAfterCommands(type, _options, dryRun) {
+    if (summaryRequest) diagLog('afterCommands', `type=${type} dryRun=${Boolean(dryRun)}`);
     if (!settings?.enabled) return;
     refreshFinalHooks();
     if (dryRun) return;
@@ -3420,14 +3460,17 @@ function onGenerationAfterCommands(type, _options, dryRun) {
 }
 
 globalThis.meowLargeSummaryGenerationInterceptor = (_chat, _contextSize, abort, type) => {
+    if (summaryRequest || sendLockDepth) diagLog('interceptor', `type=${type} lock=${sendLockDepth} claimed=${Boolean(summaryRequest?.interceptorClaimed)} pending=${Boolean(summaryRequest?.interceptorPending)} after=${Boolean(summaryRequest?.afterCommands)} sending=${Boolean(summaryRequest?.sending)}`);
     if (!settings?.enabled) {
         if (disabledCleanupPending) {
+            diagLog('interceptor-abort', 'disabledCleanup');
             abort(true);
             notify('info', '正在停用旧总结条目，完成后就能发送喵。', '', { preventDuplicates: true });
         }
         return;
     }
     if (getContext()?.chatMetadata?.[MODULE_NAME]?.pendingContinuation) {
+        diagLog('interceptor-abort', 'pendingContinuation');
         abort(true);
         notify('info', '正在确认导入的总结。若导入未完成，可在当前聊天点“重试导入总结”。', '', { preventDuplicates: true });
         return;
@@ -3439,6 +3482,7 @@ globalThis.meowLargeSummaryGenerationInterceptor = (_chat, _contextSize, abort, 
     if (type === 'quiet' && summaryRequest && !summaryRequest.interceptorClaimed
         && (summaryRequest.sending || summaryRequest.afterCommands || summaryRequest.interceptorPending)
         && !summaryWasCancelled()) {
+        diagLog('interceptor-pass', 'claim');
         summaryRequest.interceptorClaimed = true;
         summaryRequest.afterCommands = false;
         summaryRequest.interceptorPending = false;
@@ -3448,11 +3492,12 @@ globalThis.meowLargeSummaryGenerationInterceptor = (_chat, _contextSize, abort, 
     // The supported ST interceptor aborts a model generation after slash
     // parsing. Local commands never reach it, and no waiter holds their script.
     if (sendLockDepth) {
+        diagLog('interceptor-abort', `sendLock type=${type}`);
         abort(true);
         notify('info', '正在检查上下文或进行大总结，请处理完成后再生成。', '喵喵大总结', { preventDuplicates: true });
         return;
     }
-    if (type === 'quiet') return;
+    if (type === 'quiet') { diagLog('interceptor-pass', 'quiet'); return; }
     const blocked = memoryBlockReason();
     if (!blocked) return;
     abort(true);
@@ -5180,6 +5225,7 @@ function initialize() {
     document.addEventListener('keydown', blockSendInput, true);
     document.addEventListener('submit', blockSendInput, true);
     context.eventSource.on(context.eventTypes.GENERATION_STARTED, (_type, _options, dryRun) => {
+        if (summaryRequest) diagLog('genStarted', `type=${_type} dryRun=${Boolean(dryRun)}`);
         if (!dryRun) {
             liteContextRevision++;
             if (pendingGeneration?.lite) {
