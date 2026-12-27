@@ -26,7 +26,7 @@ import { MODULE_NAME, ENTRY_MARKER, resetArchive, bindArchiveIdentity, planBranc
 import { entryMetadata, listOwnedEntries, isOwnedEntry, summaryComment, archiveRecords, hasWorldBookEdit, consolidateArchive } from './modules/summary-archive.js';
 import { backupMemory, backupMetadata, isStrippedSummary, buildEntryIndex, repairEntryMarkers, repairedEntryIds, adoptChatEntry, labelOrphanEntries } from './modules/summary-archive.js';
 
-const EXTENSION_VERSION = '1.11.2';
+const EXTENSION_VERSION = '1.11.3';
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
 let settings;
@@ -1282,8 +1282,20 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
         // 请求体被其他脚本改写时不报错，下方仍用 buildSecondaryRequest 以副 API
         // config 强制覆盖 model/custom_url/headers，目的地不会回落主通道。
         const secondaryTarget = observing && secondary && generationUrl && typeof init?.body === 'string'
-            && (matches || init.body.includes(JSON.stringify(request.prompt).slice(1, -1)));
+            && (matches || init.body.includes(JSON.stringify(request.prompt).slice(1, -1))
+                // 桃桃版：宿主 quiet 事件 data.type 与预期不同等情况下 onMainApiRequest
+                // 可能没跑（request.sent 未置、总结模板未拼进 messages），但 quiet_prompt
+                // 任务说明已在组装结果里，凭它认出这是本次总结请求，下方补做 hook 的拼装。
+                || (!request.sent && init.body.includes(SUMMARY_TASK_INSTRUCTION)));
         let response;
+        if (secondaryTarget && request.coverage && !request.coverage.observed) {
+            // 覆盖事件也没观察到时，用最终请求体本身核对原文覆盖；核对不过仍走下方拦截。
+            try {
+                const assembled = JSON.parse(init.body);
+                const missing = createCoverageVerifier(assembled.messages ?? assembled.prompt ?? assembled.input)(request.coverage.sources);
+                if (!missing?.length) { request.coverage.observed = true; request.coverage.missing = missing; }
+            } catch { /* 解析失败保持未观察，下方按输入不完整报错 */ }
+        }
         if ((matches || secondaryTarget) && request.coverage) { // 桃桃版：副 API 放行时同样做原文覆盖核对
             const missing = request.coverage.missing;
             if (!request.coverage.observed || missing === null || missing.length) {
@@ -1300,6 +1312,16 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false, reso
             try {
                 assertSummaryActive();
                 const original = JSON.parse(init.body);
+                if (secondary && !request.sent) {
+                    // 桃桃版：onMainApiRequest 没跑到时，在这里补它本该做的拼装，
+                    // 与 hook 内逻辑一致（sourceOnly 只发模板、tail 把组装结果包成资料）。
+                    if (request.sourceOnly) original.messages = [{ role: 'user', content: request.prompt }];
+                    else if (request.position === 'tail' && Array.isArray(original.messages)) {
+                        original.messages = buildSummaryMessages(original.messages, request.prompt);
+                    }
+                    request.sent = true;
+                    request.expectedBody = init.body;
+                }
                 if (route && route.route !== externalRoute) throw new Error(EXTERNAL_ROUTE_ERROR);
                 let payload = external ? buildExternalRequest(context, original, external)
                     : secondary ? buildSecondaryRequest(context, original, secondary) : { ...original };
