@@ -26,7 +26,7 @@ import { MODULE_NAME, ENTRY_MARKER, resetArchive, bindArchiveIdentity, planBranc
 import { entryMetadata, listOwnedEntries, isOwnedEntry, summaryComment, archiveRecords, hasWorldBookEdit, consolidateArchive } from './modules/summary-archive.js';
 import { backupMemory, backupMetadata, isStrippedSummary, buildEntryIndex, repairEntryMarkers, repairedEntryIds, adoptChatEntry, labelOrphanEntries } from './modules/summary-archive.js';
 
-const EXTENSION_VERSION = '1.11.3';
+const EXTENSION_VERSION = '1.11.4';
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
 let settings;
@@ -3432,7 +3432,15 @@ globalThis.meowLargeSummaryGenerationInterceptor = (_chat, _contextSize, abort, 
         notify('info', '正在确认导入的总结。若导入未完成，可在当前聊天点“重试导入总结”。', '', { preventDuplicates: true });
         return;
     }
-    if (type === 'quiet' && summaryRequest?.interceptorPending && !summaryWasCancelled()) {
+    // 桃桃版：宿主 GENERATION_AFTER_COMMANDS 的 type/时序与预期不同时
+    // interceptorPending 可能没置上，总结自己的 quiet 生成会被下方 sendLock
+    // 掐掉、请求根本不发。总结请求活跃期间的第一个 quiet 即视为本次总结
+    // 放行（单次认领，之后 quiet/normal/continue 仍被 sendLock 拦）。
+    if (type === 'quiet' && summaryRequest && !summaryRequest.interceptorClaimed
+        && (summaryRequest.sending || summaryRequest.afterCommands || summaryRequest.interceptorPending)
+        && !summaryWasCancelled()) {
+        summaryRequest.interceptorClaimed = true;
+        summaryRequest.afterCommands = false;
         summaryRequest.interceptorPending = false;
         captureCoverageSources(summaryRequest.coverage, _chat);
         return;
